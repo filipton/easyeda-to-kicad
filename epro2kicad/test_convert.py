@@ -316,6 +316,34 @@ def embedded_library():
         assert proj.footprints["a_c1"].of("PAD")[0].str("num") == "A1"
 
 
+def agent_cli():
+    import contextlib
+    import io
+    import json
+    import tempfile
+    import zipfile
+    from pathlib import Path
+    from .__main__ import main as cli
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td, "source.epro")
+        with zipfile.ZipFile(src, "w") as z:
+            z.writestr("project.json", json.dumps({"pcbs": {"a": "Example"}}))
+            z.writestr("PCB/a.epcb", '["HEAD",{}]')
+        for opts, expected in ((["--list"], 0), ([], 0), (["-b", "missing"], 2)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert cli([str(src), "--json", *opts]) == expected
+            data = json.loads(out.getvalue())
+            if expected:
+                assert "error" in data
+            elif opts:
+                assert data["boards"][0]["name"] == "Example"
+            else:
+                board = data["boards"][0]
+                assert Path(board["project"]).is_file() and Path(board["report"]).is_file()
+                assert board["checks"]["drc"] is None
+
+
 def duplicate_pads():
     from .easyeda.project import Doc, Project
     from .kicad.board import BoardConverter
@@ -339,7 +367,7 @@ def duplicate_pads():
 
 def main():
     for check in (text_layout, polygons, rules, net_names, v3_records, net_integrity, manufacturing_layers, sheet_links,
-                  project_output, archive_integrity, safe_import, embedded_library, duplicate_pads):
+                  project_output, archive_integrity, safe_import, embedded_library, agent_cli, duplicate_pads):
         check()
     print("translation rules: ok")
 

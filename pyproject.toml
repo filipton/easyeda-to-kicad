@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epro2kicad"
+version = "1.0.0"
+description = "Convert EasyEDA Pro projects and LCSC parts to native KiCad 10 files"
+requires-python = ">=3.9"
+
+[project.scripts]
+epro2kicad = "epro2kicad.__main__:main"
+
+[tool.setuptools]
+packages = ["epro2kicad", "epro2kicad.easyeda", "epro2kicad.kicad"]
+
+[tool.setuptools.package-data]
+epro2kicad = ["panel.html", "kicad/templates/*"]

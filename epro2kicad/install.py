@@ -354,6 +354,9 @@ def install_closer() -> None:
 
 
 def install(autostart: bool) -> int:
+    if not os.path.isfile(os.path.join(REPO, "kicad_plugin", "plugin.json")):
+        print("Install the KiCad extension from the source checkout.", file=sys.stderr)
+        return 2
     dest = os.path.join(plugins_dir(), PLUGIN_ID)
     if os.path.exists(dest):
         shutil.rmtree(dest)
