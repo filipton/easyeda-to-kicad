@@ -1,0 +1,72 @@
+[
+  {
+    "repo": "YuzukiHD/YuzukiChameleon",
+    "revision": "45c131bf828dbd401102a70109ff82ea67550f5a",
+    "path": "Hardware/EDAProject/ProProject_Yuzuki_Chameleon_2022-08-21.zip",
+    "sha256": "c688d0565197ed1d8719f3e37b690313a5f140c9c7c5cf19e7b1524d5421590d",
+    "boards": 3
+  },
+  {
+    "repo": "AvaotaSBC/Avaota-A1",
+    "revision": "bbd81c54c9a971e8fd9397fec958a9d9afebdffe",
+    "path": "hardware/v1.4/03_GERBER/Gerber_PCB1_2024-05-20.zip",
+    "sha256": "61d2f7cad0137fa14660637f21957c9eda0de3962e19b1006c1df719238af749",
+    "gerber_for": "Avaota Pi A"
+  },
+  {
+    "repo": "AvaotaSBC/Avaota-A1",
+    "revision": "bbd81c54c9a971e8fd9397fec958a9d9afebdffe",
+    "path": "hardware/v1.4/08_JLCEDA/ProPrj_Avaota A1 八核 AIoT 开发板_2024-05-20.epro",
+    "sha256": "a08d6b190b034455ce3941dad1c47cae812a917def3b7929a2ad29e24e98dac2",
+    "boards": 5
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/ESP32S31-epro2/ESP32S31.epro2",
+    "sha256": "a1b8f97d45df3d1e02ac7ecd9a5b26818fab769bd959124ca10ba30e89469bf0",
+    "boards": 2
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/H610-epro2/H610.epro2",
+    "sha256": "9e5b74b4ae9e12de50f8d07f519e7a6c41dc35ae4b25f7d8efbd209c149ca58e",
+    "boards": 1
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/RA6E2-epro2/RA6E2.epro2",
+    "sha256": "39a1686a90edd94721611e83df0093a6602e044b36200cbd5a6432c14d9734b5",
+    "boards": 4
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/ReuseBlock_A3967-epro2/ReuseBlock_A3967.epro2",
+    "sha256": "c17291c2339b76c68653508a104dee4cc3390d3f54e9e43d57467e22272110c0",
+    "boards": 3
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/X86-PC/X86-PC.epro2",
+    "sha256": "681e68be6bbf7481f51f278252bdd9301d85144e83c66b526a92e9695af5e066",
+    "boards": 1
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/full-objects-epro2/full-objects.epro2",
+    "sha256": "b4436365f23a8cace6bd234b1582004766b69759daeeb746d456698b0cdde1b2",
+    "boards": 6
+  },
+  {
+    "repo": "easyeda/easyeda-viewer",
+    "revision": "6afb7258e8e46bd636240e8113a48a883f9488f8",
+    "path": "samples/viewer_fulltest-epro2/viewer_fulltest.epro2",
+    "sha256": "3dca9157a9cefefe30f4177a07c9e85ab83104eaf7dfb5d6626c64d8bcd6b68e",
+    "boards": 6
+  }
+]

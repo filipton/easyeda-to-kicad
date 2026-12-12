@@ -48,10 +48,7 @@ LAYERS = {
     "bsilk": ("BottomSilkscreenLayer.GBO", "B.SilkS", "B_Silkscreen"),
     "fcu": ("TopLayer.GTL", "F.Cu", "F_Cu"),
     "bcu": ("BottomLayer.GBL", "B.Cu", "B_Cu"),
-    "in1": ("InnerLayer1.G1", "In1.Cu", "In1_Cu"),
-    "in2": ("InnerLayer2.G2", "In2.Cu", "In2_Cu"),
-    "in3": ("InnerLayer3.G3", "In3.Cu", "In3_Cu"),
-    "in4": ("InnerLayer4.G4", "In4.Cu", "In4_Cu"),
+    **{f"in{i}": (f"InnerLayer{i}.G{i}", f"In{i}.Cu", f"In{i}_Cu") for i in range(1, 31)},
     "fmask": ("TopSolderMaskLayer.GTS", "F.Mask", "F_Mask"),
     "bmask": ("BottomSolderMaskLayer.GBS", "B.Mask", "B_Mask"),
     "fpaste": ("TopPasteMaskLayer.GTP", "F.Paste", "F_Paste"),
@@ -65,7 +62,15 @@ def find(directory: str, suffix: str) -> str | None:
     return hits[0] if hits else None
 
 
-def compare(pcb: str, ee_dir: str, out: str, dpmm: float = 40, layers: list | None = None, quiet: bool = False):
+def canvas_origin(doc):
+    canvas = next(iter(doc.of("CANVAS")), None)
+    if canvas is None:
+        return 0.0, 0.0
+    return canvas.num("originX") * MIL, canvas.num("originY") * MIL
+
+
+def compare(pcb: str, ee_dir: str, out: str, dpmm: float = 40, layers: list | None = None, quiet: bool = False,
+            origin=(0.0, 0.0)):
     """-> {layer: dict(ee, kicad, only_ee, only_kicad, mismatch, iou)}; images and masks written to `out`."""
     os.makedirs(out, exist_ok=True)
     want = [k for k in (layers or list(LAYERS)) if find(ee_dir, LAYERS[k][0])]
@@ -83,7 +88,9 @@ def compare(pcb: str, ee_dir: str, out: str, dpmm: float = 40, layers: list | No
     ee_edge, k_edge = Gerber.load(find(ee_dir, LAYERS["edge"][0])), Gerber.load(kfile["edge"])
     eb, kb = ee_edge.bbox, k_edge.bbox
     dx_raw, dy_raw = (kb[0] + kb[2]) / 2 - (eb[0] + eb[2]) / 2, (kb[1] + kb[3]) / 2 - (eb[1] + eb[3]) / 2
-    dx, dy = round(dx_raw), round(dy_raw)
+    # The converter centres the board at whole mm. EasyEDA plots relative to its canvas origin.
+    ox, oy = origin
+    dx, dy = round(dx_raw - ox) + ox, round(dy_raw - oy) + oy
     if not quiet:
         print(f"offset KiCad - EasyEDA: ({dx_raw:.4f}, {dy_raw:.4f}) mm -> ({dx}, {dy})")
         print(f"{'layer':8} {'EE px':>9} {'KiCad px':>9} {'only EE':>9} {'only Ki':>9} {'mismatch':>9}  IoU")
@@ -179,6 +186,7 @@ def texts(proj, doc, pcb: str, ee_dir: str, out: str, dx: float, dy: float, dpmm
     if r.returncode:
         raise RuntimeError(r.stdout + r.stderr)
     rows, missing = [], []
+    ox, oy = canvas_origin(doc)
     for lid, (ee_suffix, klayer, kpart, back) in SILK.items():
         ef, kf = find(ee_dir, ee_suffix), glob.glob(os.path.join(kdir, f"*-{kpart}.*"))
         recs = [t for t in records(proj, doc) if t[1] == lid]
@@ -195,6 +203,7 @@ def texts(proj, doc, pcb: str, ee_dir: str, out: str, dx: float, dy: float, dpmm
         A = e.raster(x0, y1, W, H, dpmm, sections={"Text"})
         B = q.raster(x0 + dx, y1 + dy, W, H, dpmm) if q and q.bbox else np.zeros((H, W), bool)
         for label, _, x, y, ang, origin, font, stroke, text, fam, rec in recs:
+            x, y = x - ox / MIL, y - oy / MIL
             h_al, v_al = (origin or "LEFT_BOTTOM").upper().split("_", 1) if "_" in (origin or "") else ("LEFT", "BOTTOM")
             if fam in textfit.LINE_FONTS:  # the text box as EasyEDA lays it out, plus a margin
                 L, Hb, _ = textfit.ee_layout(text, font, stroke, fam)
@@ -311,7 +320,7 @@ def main() -> int:
     b = boards[0]
     reps = convert_project(a.project, os.path.join(out, "kicad"), Options(boards=[b.name]), log=lambda *_: None)
     pcb = os.path.join(reps[0].out_dir, proj_name(b.name) + ".kicad_pcb")
-    res = compare(pcb, ee_dir, os.path.join(out, "layers"), a.dpmm, quiet=True)
+    res = compare(pcb, ee_dir, os.path.join(out, "layers"), a.dpmm, quiet=True, origin=canvas_origin(proj.pcbs[b.pcb]))
     dx, dy = (float(v) for v in open(os.path.join(out, "layers", "edge.origin")).read().split()[3:5])
     print(f"{b.name}: {pcb}")
     print("layers differing (share of the pixels either side has):")
