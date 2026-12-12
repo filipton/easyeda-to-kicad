@@ -685,7 +685,7 @@ async function openDetail(p) {
     }
     $('#dinfo').innerHTML = `<h4>Specs</h4><table>${d.specs.filter(([, v]) => v !== '-').map(([k, v]) => `<tr><td>${esc(k)}</td><td>${k === 'Datasheet' ? `<a href="#" data-open="${esc(d.code)}/datasheet">open</a>` : esc(v)}</td></tr>`).join('')}
       <tr><td>KiCad symbol</td><td>${d.stock ? `standard ${esc(d.stock)} (pins mapped to the pads)` : 'converted from EasyEDA'} · ${d.pins} pins${d.units > 1 ? ' · ' + d.units + ' units' : ''}</td></tr>
-      <tr><td>KiCad footprint</td><td>${esc(d.footprint)}</td></tr><tr><td>3D model</td><td>${d.has_3d ? 'yes (STEP)' : 'no'}</td></tr></table>`;
+      <tr><td>KiCad footprint</td><td>${esc(d.footprint)}</td></tr><tr><td>3D model</td><td id="dmodel">${esc(d.note || (!d.has_3d ? 'None listed' : d.step_ready ? 'STEP ready' : 'Listed by LCSC'))}</td></tr></table>`;
     symPreview(p, d, my);
     loadSvg($('.pvbox.fp'), `/preview/${p.code}/footprint.svg`, my, 'footprint');
   } catch (e) {
@@ -785,17 +785,19 @@ async function place(p, easyeda) {
   const name = `<b>${esc(p.mpn)}</b>`, with3d = $('#m3d').checked;
   try {
     toast('busy', `Preparing ${name}${with3d ? ' with its 3D model' : ''}…`);
-    const man = await getJSON(`/api/manifest/${p.code}?3d=${with3d ? 1 : 0}${easyeda ? '&sym=easyeda' : ''}`, {timeout: 240000});
+    const {note, ...man} = await getJSON(`/api/manifest/${p.code}?3d=${with3d ? 1 : 0}${easyeda ? '&sym=easyeda' : ''}`, {timeout: 240000});
+    const no3d = with3d && !man.assets.some(a => a.asset_type === '3dmodel');
+    const warning = no3d ? 'Placed without a 3D model. ' + esc(note || '') : '';
+    if (with3d && st.open?.code === p.code && $('#dmodel')) $('#dmodel').textContent = no3d ? note || 'Unavailable' : 'STEP ready';
     toast('busy', `KiCad is adding ${name} to the project's library…`);
     // KiCad 10 fails the first save into a not-yet-existing remote library; the retry finds it
     try { await rpc('PLACE_COMPONENT', man); }
     catch (e) { if (!/save the downloaded symbol/i.test(e.message)) throw e; await rpc('PLACE_COMPONENT', man); }
-    const no3d = with3d && !man.assets.some(a => a.asset_type === '3dmodel');
-    toast('ok', `${name} is on the cursor. Click in the schematic to put it down.`, no3d ? 'Placed without a 3D model: LCSC has none for this part, or it couldn\'t be downloaded.' : '');
+    toast('ok', `${name} is on the cursor. Click in the schematic to put it down.`, warning);
     if (!matchMedia('(min-width:1040px)').matches) closeDetail();   // the dialog covers the list; docked details stay
     quiet('/api/placed/' + p.code, {method: 'POST'});  // provider makes the project's library paths relative
     getJSON('/api/close-panel', {method: 'POST'}).catch(e => {   // works once macOS allows it; say so once, not as a failure
-      if (closeHint || !/System Settings/.test(e.message)) return;
+      if (warning || closeHint || !/System Settings/.test(e.message)) return;
       closeHint = true;
       toast('ok', `${name} is on the cursor. Click in the schematic to put it down.`, 'This window can close itself after Place: ' + esc(e.message.replace(/^.*?: /, '')));
     });

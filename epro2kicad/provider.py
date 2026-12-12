@@ -722,14 +722,12 @@ class Prepared:
             dev = lcsc.fetch_device(self.code)
             if _category.get(self.code):  # from the search results; also tells op-amps from comparators
                 dev.setdefault("attributes", {}).setdefault("LCSC Category", _category[self.code])
-            p = lcsc.build_part(self.code, LIBRARY, model_path, with_3d=False, dev=dev)
-            attrs = {k: ("" if v is None else str(v)) for k, v in (dev.get("attributes") or {}).items()}
-            sym, fp = kicad_sanitize(p["sym_name"]), kicad_sanitize(p["fp_name"])
-            p["fp"].name = fp
+            p = lcsc.build_part(self.code, LIBRARY, model_path, with_3d=False, dev=dev,
+                                footprint_name=lambda name: lcsc.package_name(kicad_sanitize(name), self.code))
+            attrs = p["attrs"]
+            sym, fp = kicad_sanitize(p["sym_name"]), p["fp_name"]
             self._fp, self._attrs = p["fp"], attrs
             self.files["footprint_bare"] = self._fp_file()  # no 3D model: placed without one, or none to be had
-            if attrs.get("3D Model"):
-                p["fp"].models = [lcsc.model_from_transform(model_path(fp), attrs.get("3D Model Transform", ""))]
 
             def sym_file(node, name):  # renamed symbol: its unit sub-symbols carry the name as prefix
                 old = node[1]
@@ -747,13 +745,13 @@ class Prepared:
                 alt = kicad_sanitize(p["sym_name"] + "_EasyEDA")
                 alt_lib = sym_file(p["node_easyeda"], alt)
                 self.files["symbol_easyeda"] = (alt_lib.encode("utf-8"), CTYPES["symbol"])
-            self.files["footprint"] = self._fp_file()
+            self.files["footprint"] = self.files["footprint_bare"]
             skip = {"Symbol", "Footprint", "3D Model", "3D Model Transform", "Add into BOM", "Convert to PCB",
                     "Name", "Supplier", "Designator", "3D Model Title"}
             self.info = {"code": self.code, "symbol": sym, "footprint": fp, "mpn": p["mpn"], "value": p["value"],
                          "units": units(sym_lib), "pins": len(p["ls"].pins), "stock": p["stock"],
                          "symbol_easyeda": alt, "units_easyeda": units(alt_lib) if alt else 0,
-                         "has_3d": bool(attrs.get("3D Model")),
+                         "has_3d": p["has_3d"],
                          "datasheet": attrs.get("Datasheet", ""),
                          "specs": [[k, v] for k, v in attrs.items() if k not in skip and v and not v.startswith("=")]}
         except Exception as e:  # shown in the panel
@@ -775,11 +773,8 @@ class Prepared:
     def _step(self):
         try:
             if self.info["has_3d"]:
-                step = lcsc.fetch_step(self._attrs)
-                # centre the model the way EasyEDA does (needs the STEP itself)
-                self._fp.models = [lcsc.model_from_transform(model_path(self.info["footprint"]),
-                                                             self._attrs.get("3D Model Transform", ""),
-                                                             lcsc.step_extent(step))]
+                step, model = lcsc.part_model(self._attrs, model_path(self.info["footprint"]))
+                self._fp.models = [model]
                 self.files["footprint"] = self._fp_file()
                 self.files["3dmodel"] = (step, CTYPES["3dmodel"])
         except Exception as e:  # part still placeable without 3D
@@ -832,10 +827,16 @@ class Prepared:
         """What KiCad is to download for a Place. easyeda: EasyEDA's own symbol drawing instead of KiCad's standard
         one. The footprint names a 3D model exactly when the model comes with it; placed without one (the user's
         choice, or the download failed) it is the plain footprint, not one pointing at a file that isn't there."""
+        note = ""
         if with_3d and self.info.get("has_3d"):
             self.need("step")
-            self.step_done.wait(120)
+            if not self.step_done.wait(120):
+                note = "The STEP download timed out."
         files = dict(self.files)  # one consistent set: the STEP may arrive (and change the footprint) any moment
+        if with_3d and "3dmodel" not in files:
+            note = note or self.info.get("note") or "LCSC lists no 3D model for this part."
+        else:
+            note = ""
         with_3d = with_3d and "3dmodel" in files
         sym_file = "symbol_easyeda" if easyeda and "symbol_easyeda" in files else "symbol"
         sym_name = self.info["symbol_easyeda"] if sym_file == "symbol_easyeda" else self.info["symbol"]
@@ -854,7 +855,7 @@ class Prepared:
                            "download_url": f"{BASE}/asset/{self.code}/{file}?v={sha}", "required": kind != "3dmodel"})
         return {"part_id": self.code, "display_name": f"{self.info['mpn']} ({self.code})",
                 "summary": self.info.get("value", ""), "symbol_name": sym_name,
-                "library_name": LIBRARY, "assets": assets}
+                "library_name": LIBRARY, "assets": assets, "note": note}
 
 
 def prepared(code: str) -> Prepared:
