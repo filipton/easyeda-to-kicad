@@ -145,12 +145,14 @@ class BoardConverter:
                          if r.d.get("groupId") not in (None, 0, "0", "") and r.type != "REUSE_BLOCK"}
         self.group_members: dict[str, list] = {}
         self.fp_opts = FpOptions(default_mask_mil=self.rules.mask, default_paste_mil=self.rules.paste,
-                                 courtyard_margin=mm(self.rules.device_clearance or 0.0) / 2)
+                                 courtyard_margin=mm(self.rules.device_clearance or 0.0) / 2,
+                                 via_tenting=(self.rules.via_tented, self.rules.via_bottom_tented))
         self.offset = (0.0, 0.0)
         self.items: list = []
         self.nets: set[str] = set()
         self.lib_fps: dict[str, Footprint] = {}
         self.pad_nets: dict = {}
+        self.ambiguous_pads: set = set()
         self.stats: dict = {}
 
     # ------------------------------------------------------------------ utils
@@ -245,6 +247,8 @@ class BoardConverter:
                 self.warn.append(f"{t} {r.id}: {e!r}")
         self.stats.update(footprints=len(fps_sexp), tracks=len(segs), vias=len(vias), zones=len(zones),
                           graphics=len(gr))
+        if self.ambiguous_pads:
+            self.stats["ambiguous_pad_numbers"] = len(self.ambiguous_pads)
         head = self._header()
         body = head + fps_sexp + gr + segs + vias + zones
         body += self._groups(body) + [[Sym("embedded_fonts"), NO]]
@@ -305,10 +309,11 @@ class BoardConverter:
             o = self.P(canvas.num("originX"), canvas.num("originY"))
             at = next(i for i, x in enumerate(setup) if isinstance(x, list) and x[:1] == [Sym("pcbplotparams")])
             setup[at:at] = [[Sym("aux_axis_origin"), *o], [Sym("grid_origin"), *o]]
-        if not self.rules.via_tented:
+        if not self.rules.via_tented or not self.rules.via_bottom_tented:
             for x in setup:
                 if isinstance(x, list) and x and x[0] == "tenting":
-                    x[1:] = [[Sym("front"), NO], [Sym("back"), NO]]
+                    x[1:] = [[Sym("front"), YES if self.rules.via_tented else NO],
+                             [Sym("back"), YES if self.rules.via_bottom_tented else NO]]
         title = self.doc.title or self.proj.title
         lt = L.board_layers_table(self.lm, {self.lm.inner[k]: v for k, v in self.inner_types.items()})
         return [
@@ -447,7 +452,14 @@ class BoardConverter:
             if p.kind == "np_thru_hole" and not p.number:
                 nn = None
             if des and p.number:
-                self.pad_nets[(des, p.number)] = nn or ""
+                key = (des, p.number)
+                if key in self.pad_nets and self.pad_nets[key] != (nn or ""):
+                    # An override keyed by number would short the two nets on the second pass.
+                    self.ambiguous_pads.add(key)
+                    del self.pad_nets[key]
+                    self.warn.append(f"{des}.{p.number} occurs on different PCB nets. Kept each pad's original connection.")
+                if key not in self.ambiguous_pads:
+                    self.pad_nets[key] = nn or ""
             ov = self.pad_override.get((des, p.number)) if des and p.number else None
             if ov is not None:
                 p.net = ov or None
@@ -459,7 +471,7 @@ class BoardConverter:
             if pi:
                 if pi[0]:
                     p.pinfunction = pi[0]
-                p.pintype = pi[1] + ("+no_connect" if p.net and p.net.startswith("unconnected-") else "")
+                p.pintype = pi[1] + ("+no_connect" if p.net and p.net.startswith("unconnected-(") else "")
         # reference / value texts
         ref = fp.ref_text()
         if ref is not None:
@@ -508,7 +520,7 @@ class BoardConverter:
         # model: footprint models are attached in the library footprint already
         model = self.models.get(f"comp:{c.id}")  # this instance's own 3D model / transform
         return footprint_board_sexp(fp, lib_id, pos, kangle, back, uid, path, sheetname, sheetfile, props, attr,
-                                    locked=bool(c.d.get("locked")), model_override=[model] if model else None)
+                                    locked=c.bool("locked"), model_override=[model] if model else None)
 
     def _fit_text(self, r: Rec, text: str, angle: float, back: bool) -> textfit.Fit:
         """Where KiCad has to put the text of a STRING / ATTR record (line font, or a TrueType font with EasyEDA's
@@ -607,11 +619,9 @@ class BoardConverter:
         w = mm(r.num("width"))
         if L.is_copper(layer):
             n = [Sym("segment"), [Sym("start"), *a], [Sym("end"), *b], [Sym("width"), rnd(w, 4)], [Sym("layer"), layer]]
-            if r.d.get("locked"):
-                n.insert(1, Sym("locked"))
             n.append([Sym("net"), self.net(r.str("netName"))])
             n.append([Sym("uuid"), self.uid("seg", r.id)])
-            segs.append(n)
+            segs.append(self._lock(n, r))
         else:
             if layer == "Edge.Cuts" or lid == L.MULTI:
                 layer, w = "Edge.Cuts", w or 0.05  # EasyEDA's own line width
@@ -633,15 +643,7 @@ class BoardConverter:
         # endpoints drift off their pads -> emit a straight track/line instead (bulge < 1 um)
         sagitta = mm(geom.dist(s, e)) * abs(math.radians(sweep)) / 8
         if sagitta < 0.001:
-            if L.is_copper(layer):
-                segs.append([Sym("segment"), [Sym("start"), *pts[0]], [Sym("end"), *pts[2]], [Sym("width"), rnd(w, 4)],
-                             [Sym("layer"), layer], [Sym("net"), self.net(r.str("netName"))],
-                             [Sym("uuid"), self.uid("arc", r.id)]])
-                return
-            pts = [pts[0], pts[2]]
-            if layer == "Edge.Cuts" or lid == L.MULTI:
-                layer, w = "Edge.Cuts", w or 0.05  # EasyEDA's own line width
-            gr.append(graphic_sexp(Graphic("line", layer, w, pts), self.uid("ga", r.id), prefix="gr_"))
+            self._line(r, gr, segs)
             return
         if L.is_copper(layer):
             n = [Sym("arc"), [Sym("start"), *pts[0]], [Sym("mid"), *pts[1]], [Sym("end"), *pts[2]],
@@ -674,14 +676,17 @@ class BoardConverter:
         if isinstance(unused, list) and unused and self.lm.inner:
             # EasyEDA hides the rings on unconnected inner layers; KiCad works out the same itself
             n += [[Sym("remove_unused_layers"), YES], [Sym("keep_end_layers"), YES]]
-        if r.d.get("locked"):
-            n.insert(1, Sym("locked"))
-        exp = r.d.get("topSolderExpansion")
-        if isinstance(exp, (int, float)) and exp > -999 and self.rules.via_tented:
-            n.append([Sym("tenting"), [Sym("front"), NO], [Sym("back"), NO]])
+        defaults = (self.rules.via_tented, self.rules.via_bottom_tented)
+        tenting = []
+        for face, default in zip(("top", "bottom"), defaults):
+            exp = r.d.get(face + "SolderExpansion")
+            tenting.append(exp <= -999 if isinstance(exp, (int, float)) else default)
+        if tuple(tenting) != defaults:
+            n.append([Sym("tenting"), [Sym("front"), YES if tenting[0] else NO],
+                      [Sym("back"), YES if tenting[1] else NO]])
         n.append([Sym("net"), self.net(r.str("netName"))])
         n.append([Sym("uuid"), self.uid("via", r.id)])
-        return n
+        return self._lock(n, r)
 
     def _shape_to_board(self, shape: geom.Shape, layer: str, width: float, fill=False) -> list[Graphic]:
         # convert in EasyEDA space (origin 0) then translate to board coordinates
@@ -892,7 +897,7 @@ class BoardConverter:
         self.stats["plane regions"] = self.stats.get("plane regions", 0) + 1
         uid = self.uid("zone", r.id)
         n = [Sym("zone"), [Sym("net"), self.net(r.str("netName"))], [Sym("layer"), layer], [Sym("uuid"), uid]]
-        if r.d.get("locked"):
+        if r.bool("locked"):
             n.append([Sym("locked"), YES])
         n += [[Sym("hatch"), Sym("edge"), 0.5], [Sym("priority"), prio]]
         connect, gap, spoke = self._connect_pads(cop, clr)
@@ -926,7 +931,7 @@ class BoardConverter:
              [Sym("uuid"), self.uid("zone", r.id)]]
         if r.str("name"):
             n.append([Sym("name"), r.str("name")])
-        if r.d.get("locked"):
+        if r.bool("locked"):
             n.append([Sym("locked"), YES])
         n.append([Sym("hatch"), Sym("edge"), 0.5])
         if prio > 0:

@@ -133,13 +133,17 @@ class Pad:
     prop: str | None = None  # KiCad fabrication property, e.g. pad_prop_testpoint
     thermal_angle: float | None = None
     unused_inner: list | None = None  # EasyEDA ids of inner layers without a ring (unusedInnerLayers)
+    flipped_via_layers: list | None = None
     stack: dict = field(default_factory=dict)  # "Inner" / "B.Cu" -> (shape, size, rratio, primitives)
 
     def flipped(self) -> "Pad":
         p = Pad(**{k: (list(v) if isinstance(v, list) else v) for k, v in self.__dict__.items()})
         p.at = (self.at[0], -self.at[1])
         p.angle = -self.angle
-        p.layers = [L.flip_layer(x) for x in self.layers]
+        if self.flipped_via_layers is None:
+            p.layers = [L.flip_layer(x) for x in self.layers]
+        else:
+            p.layers, p.flipped_via_layers = list(self.flipped_via_layers), list(self.layers)
         p.drill_offset = (self.drill_offset[0], -self.drill_offset[1])
         p.primitives = [[(x, -y) for x, y in poly] for poly in self.primitives]
         if self.stack:  # front and back swap sides
@@ -541,6 +545,7 @@ class FpOptions:
     # room around pads and body.  KiCad's libraries use 0.25 mm; a translated board gets half of EasyEDA's
     # component-to-component clearance, so that touching courtyards mean what that rule means
     courtyard_margin: float = 0.25
+    via_tenting: tuple = (True, True)
 
 
 def _shape_graphics(shape: geom.Shape, layer: str, width: float, origin, fill=False) -> list[Graphic]:
@@ -604,10 +609,12 @@ def convert_pad(r: Rec, lm: L.LayerMap, origin, opts: FpOptions) -> Pad | None:
         ht = (hole.get("holeType") or "ROUND").upper()
         hw = float(hole.get("width") or 0)
         hh = float(hole.get("height") or hw)
+        if ht == "ROUND":
+            hw = hh  # diameter. Some v2 pads still carry an old slot length in width.
         if hw > 0 or hh > 0:
             has_hole = True
             rel = norm_deg(r.num("relativeAngle"))
-            if ht in ("SLOT", "RECT", "OVAL") or abs(hw - hh) > 0.5:  # a ROUND hole with two sizes is a slot too
+            if ht in ("SLOT", "RECT", "OVAL") or abs(hw - hh) > 0.5:
                 if 45 <= (rel % 180) < 135:
                     hw, hh = hh, hw
                 drill = (True, mm(hw), mm(hh))
@@ -656,22 +663,27 @@ def convert_pad(r: Rec, lm: L.LayerMap, origin, opts: FpOptions) -> Pad | None:
     if has_hole and (abs(ox) > 0.05 or abs(oy) > 0.05):
         pad.drill_offset = (rnd(ox * MIL), rnd(-oy * MIL))
     # mask / paste
-    top_mask = r.d.get("topSolderExpansion")
-    if isinstance(top_mask, (int, float)) and top_mask > -1000:
-        if top_mask <= -999:
-            pass
-        elif opts.default_mask_mil is None or abs(top_mask - opts.default_mask_mil) > 0.06:
-            pad.mask_margin = mm(top_mask)
-    elif isinstance(top_mask, (int, float)) and top_mask <= -1000 and kind == "smd":
-        pad.layers = [x for x in pad.layers if not x.endswith(".Mask")]  # EasyEDA: -1000 and below = no opening
-    top_paste = r.d.get("topPasteExpansion")
-    if kind == "smd" and isinstance(top_paste, (int, float)):
-        if top_paste <= -1000:
-            # no paste from the pad itself (EasyEDA writes -3937 mil); footprints then draw their own paste
-            # shapes, e.g. a smaller window on a QFN's exposed pad
+    # A footprint's own side is used here. Flipping the instance swaps the layers later.
+    face = "bottom" if kind == "smd" and layers[0] == "B.Cu" else "top"
+    mask = r.d.get(face + "SolderExpansion")
+    if kind == "thru_hole":
+        bottom = r.d.get("bottomSolderExpansion")
+        if any(isinstance(v, (int, float)) and v <= -1000 for v in (mask, bottom)):
+            pad.layers = ["*.Cu"] + [layer for layer, v in (("F.Mask", mask), ("B.Mask", bottom))
+                                     if v is None or v > -1000]
+            if mask is not None and mask <= -1000:
+                mask = bottom
+    if isinstance(mask, (int, float)):
+        if mask <= -1000:
+            pad.layers = [x for x in pad.layers if not x.endswith(".Mask")]
+        elif opts.default_mask_mil is None or abs(mask - opts.default_mask_mil) > 0.06:
+            pad.mask_margin = mm(mask)
+    paste = r.d.get(face + "PasteExpansion")
+    if kind == "smd" and isinstance(paste, (int, float)):
+        if paste <= -1000:
             pad.layers = [x for x in pad.layers if not x.endswith(".Paste")]
-        elif abs(top_paste - opts.default_paste_mil) > 0.06:
-            pad.paste_margin = mm(top_paste)
+        elif abs(paste - opts.default_paste_mil) > 0.06:
+            pad.paste_margin = mm(paste)
     if kind == "np_thru_hole":
         # NPTH: a pad bigger than the hole gets copper on both sides
         if drill and max(pad.size) <= max(drill[1], drill[2]) + 1e-6:
@@ -700,7 +712,7 @@ def convert_pad(r: Rec, lm: L.LayerMap, origin, opts: FpOptions) -> Pad | None:
     return pad
 
 
-def _via_pad(r: Rec, origin, pads: list) -> Pad | None:
+def _via_pad(r: Rec, origin, pads: list, tenting=(True, True)) -> Pad | None:
     """A via inside a footprint (KiCad footprints have none): a plated hole pad, numbered like the pad it sits in
     (thermal vias in an exposed pad share its net) or unnumbered."""
     d, hole = mm(r.num("viaDiameter")), mm(r.num("holeDiameter"))
@@ -715,10 +727,18 @@ def _via_pad(r: Rec, origin, pads: list) -> Pad | None:
                 num = p.number
                 break
     pad = Pad(num, "thru_hole", "circle", at, 0.0, (d, d), ["*.Cu"], (False, hole, hole))
-    exp = r.d.get("topSolderExpansion")
-    if isinstance(exp, (int, float)) and exp > -999:  # opened via (null = follow the rule: tented)
-        pad.layers = ["*.Cu", "*.Mask"]
-        pad.mask_margin = mm(exp)
+    expansions = (r.d.get("topSolderExpansion"), r.d.get("bottomSolderExpansion"))
+
+    def layers(values):
+        # Explicit openings rotate with the footprint. Inherited tenting belongs to the board face.
+        masks = [layer for layer, exp, default in zip(("F.Mask", "B.Mask"), values, tenting)
+                 if (exp > -999 if isinstance(exp, (int, float)) else not default)]
+        return ["*.Cu", "*.Mask"] if len(masks) == 2 else ["*.Cu"] + masks
+
+    pad.layers = layers(expansions)
+    if tenting[0] != tenting[1]:
+        pad.flipped_via_layers = layers(expansions[::-1])
+    pad.mask_margin = next((mm(v) for v in expansions if isinstance(v, (int, float)) and v > -999), None)
     pad.zone_connect = 2  # vias connect to pours solidly
     return pad
 
@@ -800,7 +820,7 @@ def convert_footprint(doc, lm: L.LayerMap | None = None, opts: FpOptions | None 
                 pads_by_id[r.id] = p
     for r in doc.recs:
         if r.type == "VIA":
-            p = _via_pad(r, origin, fp.pads)
+            p = _via_pad(r, origin, fp.pads, opts.via_tenting)
             if p:
                 p.src_id = r.id
                 fp.pads.append(p)

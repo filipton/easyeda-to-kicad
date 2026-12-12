@@ -42,6 +42,7 @@ def compare(kicad_nets: dict[str, set], pad_nets: dict) -> dict:
     for name, nodes in kicad_nets.items():
         for nd in nodes:
             node_k[nd] = name
+    loose = {name for name, nodes in kicad_nets.items() if len(nodes) == 1 and name.startswith("unconnected-(")}
     e_groups = defaultdict(set)
     for nd, en in pad_nets.items():
         if en:
@@ -52,13 +53,13 @@ def compare(kicad_nets: dict[str, set], pad_nets: dict) -> dict:
     missing = []  # pads with a net on the PCB but no pin in the schematic
     for en, nodes in e_groups.items():
         ks = defaultdict(int)
-        for nd in nodes:
+        for nd in sorted(nodes):
             k = node_k.get(nd)
             if k is None:
                 missing.append((nd, en))
                 continue
             ks[k] += 1
-        real = {k: c for k, c in ks.items() if not k.startswith("unconnected-")}
+        real = {k: c for k, c in ks.items() if k not in loose}
         if not real:
             continue
         best = max(real, key=real.get)
@@ -69,26 +70,30 @@ def compare(kicad_nets: dict[str, set], pad_nets: dict) -> dict:
             merged[k].add(en)
     merged = {k: sorted(v) for k, v in merged.items() if len(v) > 1}
     # pins connected in the schematic but unconnected on the PCB
-    extra = []
+    extra, absent = [], []
     for name, nodes in kicad_nets.items():
-        if name.startswith("unconnected-") or len(nodes) < 2:
+        if len(nodes) < 2:
             continue
-        for nd in nodes:
-            if nd in pad_nets and not pad_nets[nd]:
+        for nd in sorted(nodes):
+            if nd not in pad_nets:
+                absent.append((nd, name))
+            elif not pad_nets[nd]:
                 extra.append((nd, name))
     # pads the PCB connects to others whose pin hangs loose in the schematic (a net of one pad connects nothing)
     open_ = sorted((nd, en) for en, nodes in e_groups.items() if len(nodes) > 1 for nd in nodes
-                   if (node_k.get(nd) or "").startswith("unconnected-"))
+                   if node_k.get(nd) in loose)
     return {"rename": rename, "split": split, "merged": merged, "missing": missing, "extra": extra, "open": open_,
-            "nets_checked": len(e_groups)}
+            "absent": absent, "nets_checked": len(e_groups)}
 
 
 def identical(cmp: dict) -> bool:
     """The PCB's nets and the schematic's connect the same pins."""
-    return not (cmp["split"] or cmp["merged"] or cmp["missing"] or cmp.get("open"))
+    return bool(cmp["nets_checked"]) and not any(cmp.get(k) for k in
+                                                   ("split", "merged", "missing", "open", "absent",
+                                                    "parity_conflicts", "ambiguous_pad_numbers", "blocked"))
 
 
-def pcb_net_names(kicad_nets: dict[str, set], pad_nets: dict, cmp: dict) -> tuple[dict, dict]:
+def pcb_net_names(kicad_nets: dict[str, set], pad_nets: dict, cmp: dict, copper_nets=()) -> tuple[dict, dict]:
     """Net names for the board: (pad -> net, EasyEDA net -> net).
 
     The EasyEDA PCB decides which pads share a net: that is the copper that exists.  The schematic only gives the
@@ -101,7 +106,10 @@ def pcb_net_names(kicad_nets: dict[str, set], pad_nets: dict, cmp: dict) -> tupl
         k = node_k.get(nd)
         if en and k:
             votes[k][en] += 1
-    final, taken = {}, set()
+    # Track-only nets keep their names even when a schematic net wants the same name.
+    reserved = set(copper_nets) - set(pad_nets.values())
+    cmp["blocked"] = [(nd, net) for nd, net in cmp["extra"] if net in reserved]
+    final, taken = {}, reserved.copy()
     for en, k in sorted(cmp["rename"].items(), key=lambda kv: -votes[kv[1]][kv[0]]):
         if k not in taken:  # one PCB net per schematic name: the one with most pads on it
             final[en] = k
@@ -119,7 +127,8 @@ def pcb_net_names(kicad_nets: dict[str, set], pad_nets: dict, cmp: dict) -> tupl
             taken.add(k)
             continue
         name, n = en, 2
-        while name in taken:  # keeps its EasyEDA name, unless another net just got that one
+        # A netless pad can still acquire its schematic name below.
+        while name in taken or name in kicad_nets:
             name, n = f"{en}_{n}", n + 1
         final[en] = name
         taken.add(name)
@@ -131,5 +140,6 @@ def pcb_net_names(kicad_nets: dict[str, set], pad_nets: dict, cmp: dict) -> tupl
             # no net on the PCB yet (it wasn't updated from the schematic since that pin was wired): the schematic's
             # net, as updating the PCB would give it.  Nothing is joined that isn't joined already: the pad has
             # no copper net, and what is missing shows as an unrouted connection
-            pads[nd] = node_k.get(nd) or ""
+            k = node_k.get(nd) or ""
+            pads[nd] = "" if k in reserved else k
     return pads, final

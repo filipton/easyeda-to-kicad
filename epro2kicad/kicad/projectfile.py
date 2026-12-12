@@ -6,6 +6,8 @@ import copy
 import json
 import os
 
+from ..sexp import quote
+
 TEMPLATES = os.path.join(os.path.dirname(__file__), "templates")
 
 
@@ -75,8 +77,7 @@ def write_lib_table(path: str, kind: str, libs: list[tuple[str, str, str]]) -> N
     head = "sym_lib_table" if kind == "sym" else "fp_lib_table"
     lines = [f"({head}", "\t(version 7)"]
     for nick, uri, descr in libs:
-        typ = "KiCad"
-        lines.append(f'\t(lib (name "{nick}")(type "{typ}")(uri "{uri}")(options "")(descr "{descr}"))')
+        lines.append(f'\t(lib (name {quote(nick)})(type "KiCad")(uri {quote(uri)})(options "")(descr {quote(descr)}))')
     lines.append(")")
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")

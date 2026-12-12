@@ -16,6 +16,8 @@ import threading
 import time
 import traceback
 
+from .convert import default_out
+
 PROJECT_EXTS = (".epro", ".epro2", ".zip")  # what EasyEDA Pro exports
 PREFS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "epro2kicad",
                      "import.json")
@@ -40,13 +42,6 @@ def save_prefs(**changes) -> None:
         os.replace(PREFS + ".tmp", PREFS)
     except OSError:
         pass  # remembering is a convenience
-
-
-def default_out(src: str, parent: str = "") -> str:
-    """<project name>-kicad, next to the EasyEDA file unless another parent folder is given (and still there)."""
-    from .convert import proj_name
-    name = proj_name(os.path.splitext(os.path.basename(src))[0]) + "-kicad"
-    return os.path.join(parent if parent and os.path.isdir(parent) else os.path.dirname(os.path.abspath(src)), name)
 
 
 def is_project(path: str) -> bool:
@@ -177,8 +172,8 @@ def action_import(path: str = "") -> int:
     tol = wx.CheckBox(pnl, label="Let rule misses of up to 3 µm pass (rounding between EasyEDA and KiCad): the rules "
                                  "of a\nboard that has them are written that little lower")
     want_3d.SetValue(bool(prefs.get("download_3d", True)))
-    std.SetValue(bool(prefs.get("kicad_symbols", True)))
-    tol.SetValue(bool(prefs.get("tolerance", True)))
+    std.SetValue(bool(prefs.get("kicad_symbols", False)))
+    tol.SetValue(bool(prefs.get("tolerance", False)))
     # progress: bar, current step, ETA; the detailed log is folded away under "Details"
     gauge = wx.Gauge(pnl, range=1000, style=wx.GA_HORIZONTAL | wx.GA_SMOOTH)
     step_lbl = wx.StaticText(pnl, label="", style=wx.ST_ELLIPSIZE_END)
@@ -245,7 +240,7 @@ def action_import(path: str = "") -> int:
         else:
             try:
                 if o and os.path.isdir(o) and os.listdir(o):
-                    text = "This folder exists already: boards converted into it before are replaced."
+                    text = "Choose a new folder if it already contains a board with the same name."
             except OSError:
                 pass
         if text != note.GetLabel():
@@ -370,7 +365,11 @@ def action_import(path: str = "") -> int:
             drc = r.checks.get("drc") or {}
             same = con and con.get("identical", not (con["split"] or con["merged"] or con["missing"]))
             parts = [r.board]
-            if con:
+            if r.failures:
+                parts.append("incomplete checks — see conversion-report.md")
+            if con and not con["nets_checked"]:
+                parts.append("no PCB nets to compare")
+            elif con:
                 parts.append("schematic and PCB nets identical" if same else "schematic/PCB nets DIFFER (see conversion-report.md)")
             if drc:
                 parts.append(f"{len(drc.get('unconnected_items', []))} unconnected")
@@ -379,7 +378,7 @@ def action_import(path: str = "") -> int:
                 parts.append(f"{n} note{'s' if n > 1 else ''} in conversion-report.md")
             lines.append("  ·  ".join(parts))
             log_box.AppendText(f"{stamp()} {r.board}: {r.out_dir}\n")
-            for w in sorted(set(r.warnings)):
+            for w in sorted(set(r.failures + r.warnings)):
                 log_box.AppendText(f"           note: {w}\n")
         pros = [(r.board, os.path.join(r.out_dir, os.path.basename(r.out_dir) + ".kicad_pro")) for r in reps or []]
         if len(pros) <= 2:

@@ -99,6 +99,7 @@ class Rules:
     mask: float = 2.0
     paste: float = 0.0
     via_tented: bool = True
+    via_bottom_tented: bool = True
     # selectors
     net_rules: dict = field(default_factory=dict)  # net -> {type: name}
     class_rules: dict = field(default_factory=dict)  # netclass -> {type: name}
@@ -248,7 +249,9 @@ def parse_rules(recs) -> Rules:
                     R.device_clearance = _mil(ctx.get("deviceClearance"), unit)
             elif typ == "SOLDER" and r.d.get("isDefault") and not fixed:
                 R.mask = _mil(ctx.get("padTopExpan", 2), unit)
-                R.via_tented = float(ctx.get("viaTopExpan", -1000) or 0) <= -999
+                top, bottom = ctx.get("viaTopExpan"), ctx.get("viaBotExpan")
+                R.via_tented = top is None or float(top) <= -999
+                R.via_bottom_tented = R.via_tented if bottom is None else float(bottom) <= -999
             elif typ == "PASTE" and r.d.get("isDefault") and not fixed:
                 R.paste = _mil(ctx.get("padTopExpan", 0), unit)
         elif isinstance(data, list):
@@ -290,7 +293,9 @@ def parse_rules(recs) -> Rules:
                 if vals:
                     R.mask = _mil(vals[0], unit)
                 if len(vals) >= 3:
-                    R.via_tented = float(vals[2] if vals[2] is not None else -1000) <= -999
+                    R.via_tented = vals[2] is None or float(vals[2]) <= -999
+                    R.via_bottom_tented = (float(vals[3]) <= -999 if len(vals) > 3 and vals[3] is not None
+                                           else R.via_tented)
             elif typ == "PASTE" and r.d.get("isDefault") in (True, 1):
                 if vals:
                     R.paste = _mil(vals[0], unit)

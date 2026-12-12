@@ -175,6 +175,9 @@ def convert_symbol(doc: Doc, name: str) -> LibSymbol:
         shape = PIN_SHAPES.get(r.d.get("pinShape"), "line")
         name_s = nm.str("value") if nm else ""
         num_s = no.str("value") if no else ""
+        if sym.kind == 22:
+            num_s, etype = str(len(sym.pins) + 1), "passive"
+            sym.ref_prefix = "#NT"
         disp = r.d.get("display")
         sym.pins.append(SymPin(num_s, name_s, r.num("x"), r.num("y"), r.num("rotation"), r.num("length"), etype,
                                shape, disp in (False, 0), _is_visible(nm) and bool(name_s),
@@ -356,7 +359,9 @@ def lib_symbol_sexp(sym: LibSymbol, lib_name: str | None = None, value: str | No
     if not names_vis:
         pn.append([Sym("hide"), YES])
     n.append(pn)
-    n += [[Sym("exclude_from_sim"), NO], [Sym("in_bom"), YES], [Sym("on_board"), YES], [Sym("in_pos_files"), YES],
+    physical = NO if sym.kind == 22 else YES
+    n += [[Sym("exclude_from_sim"), YES if sym.kind == 22 else NO], [Sym("in_bom"), physical],
+          [Sym("on_board"), physical], [Sym("in_pos_files"), physical],
           [Sym("duplicate_pin_numbers_are_jumpers"), NO]]
     bb = sym.bbox.get(1, (-5, -5, 5, 5))
     top_y = bb[3] * U + 1.27

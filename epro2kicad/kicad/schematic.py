@@ -70,13 +70,14 @@ class PageCtx:
 class SchematicConverter:
     def __init__(self, proj: Project, sch: Schematic, name: str, lib_nick: str, fp_names: dict, fp_lib_nick: str,
                  placed_fp: dict | None = None, stock: bool = False, categories: dict | None = None,
-                 stock_skip: set | None = None):
+                 stock_skip: set | None = None, pcb_nets: set | None = None):
         self.proj = proj
         self.sch = sch
         self.name = name
         self.lib = lib_nick
         self.fp_names = fp_names
         self.fp_lib = fp_lib_nick
+        self.pcb_nets = pcb_nets or set()
         self.placed_fp = placed_fp or {}
         self.root_uuid = stable_uuid("root", sch.uuid)
         self.symbols: dict[str, LibSymbol] = {}  # easyeda symbol uuid -> LibSymbol
@@ -123,7 +124,7 @@ class SchematicConverter:
         multi = len(pages) > 1
         files = {}
         ctxs = []
-        used_files = set()
+        used_files = {self.name.casefold()}
         root_file = f"{self.name}.kicad_sch"
         for i, pg in enumerate(pages):
             if multi:
@@ -131,10 +132,10 @@ class SchematicConverter:
                 fn = re.sub(r"[^\w.\-]+", "_", fn, flags=re.UNICODE)
                 base = fn
                 k = 2
-                while fn.lower() in used_files or f"{fn}.kicad_sch" == root_file:
+                while fn.casefold() in used_files:
                     fn = f"{base}_{k}"
                     k += 1
-                used_files.add(fn.lower())
+                used_files.add(fn.casefold())
                 sheet_uuid = stable_uuid("sheet", pg.uuid)
                 ctx = PageCtx(pg, sheet_uuid, f"{fn}.kicad_sch", f"/{self.root_uuid}/{sheet_uuid}")
             else:
@@ -293,6 +294,7 @@ class SchematicConverter:
             attrs[a.d.get("parentId")][a.str("key")] = a
         comps = doc.of("COMPONENT")
         self._setup_page(ctx, comps, attrs)
+        wire_nets = None
         for c in comps:
             at = attrs[c.id]
             st = self._sym_type(at)
@@ -300,7 +302,15 @@ class SchematicConverter:
                 if st == 20:
                     continue
                 if st == 22:
-                    self._short(ctx, c, at)
+                    if wire_nets is None:
+                        wire_nets = defaultdict(set)
+                        for wire in doc.of("WIRE"):
+                            label = attrs[wire.id].get("NET")
+                            if label and label.str("value"):
+                                for x1, y1, x2, y2 in wire.d.get("segments") or []:
+                                    for pt in (self.P(ctx, x1, y1), self.P(ctx, x2, y2)):
+                                        wire_nets[pt].add(label.str("value"))
+                    self._short(ctx, c, at, wire_nets)
                 elif st == 18:
                     self._power(ctx, c, at)
                 elif st == 19:
@@ -733,17 +743,41 @@ class SchematicConverter:
         ctx.labels_net.setdefault(pos, set()).add(name)
         self.stats["power"] += 1
 
-    def _short(self, ctx: PageCtx, c: Rec, at: dict):
-        """EasyEDA "net short" symbol: merges two nets.  KiCad equivalent that keeps the
-        schematic and the (single-net) PCB copper in sync is a plain wire between its pins."""
+    def _short(self, ctx: PageCtx, c: Rec, at: dict, wire_nets: dict):
+        """Keep a two-pin marker when the PCB proves that the two sides are separate."""
         ls = self.lib_symbol(self._sym_uuid(at))
-        if ls is None or len(ls.pins) < 2:
+        if ls is None or len(ls.pins) != 2:
+            self.warn.append(f"{ctx.page.name}: cannot resolve short marker {c.id}")
             return
         f, _ = self._xf(c)
-        pts = [self.P(ctx, *f((p.x, p.y))) for p in ls.pins[:2]]
+        pts = [self.P(ctx, *f((p.x, p.y))) for p in ls.pins]
+        left, right = (wire_nets[pt] for pt in pts)
+        if len(left) == len(right) == 1 and left != right and (left | right) <= self.pcb_nets:
+            lib_id = f"{self.lib}:{ls.name}"
+            ctx.lib_ids[lib_id] = ls
+            self.stats["short_markers"] += 1
+            ref = f"#NT{self.stats['short_markers']:03d}"
+            uid = stable_uuid(ctx.page.uuid, "short", c.id)
+            pos, ang = self.P(ctx, c.num("x"), c.num("y")), int(round(c.num("rotation"))) % 360
+            n = [Sym("symbol"), [Sym("lib_id"), lib_id], [Sym("at"), *pos, ang]]
+            if c.bool("isMirror"):
+                n.append([Sym("mirror"), Sym("y")])
+            n += [[Sym("unit"), 1], [Sym("exclude_from_sim"), YES], [Sym("in_bom"), NO],
+                  [Sym("on_board"), NO], [Sym("in_pos_files"), NO], [Sym("uuid"), uid]]
+            for key, val in (("Reference", ref), ("Value", ls.name), ("Footprint", ""), ("Datasheet", "")):
+                n.append(self._field(ctx, key, val, None, pos, ang, hide=True))
+            for p, pt in zip(ls.pins, pts):
+                ctx.pins.append((pt, "pin"))
+                n.append([Sym("pin"), p.number, [Sym("uuid"), stable_uuid(uid, "pin", p.number)]])
+            n.append([Sym("instances"), [Sym("project"), self.name,
+                                         [Sym("path"), ctx.path, [Sym("reference"), ref], [Sym("unit"), 1]]]])
+            ctx.items.append(n)
+            self.warn.append(f"{ctx.page.name}: {ref} keeps PCB nets {next(iter(left))} and {next(iter(right))} "
+                             "separate. Verify the intended connection at this EasyEDA short marker.")
+            return
         if pts[0] != pts[1]:
             ctx.extra_segs.append((pts[0], pts[1], f"short-{c.id}"))
-        self.warn.append(f"{ctx.page.name}: net-short symbol replaced by a wire (nets merged, as on the EasyEDA PCB)")
+        self.warn.append(f"{ctx.page.name}: net-short symbol replaced by a wire. Check the joined nets.")
         self.stats["net_shorts"] += 1
 
     def _netport(self, ctx: PageCtx, c: Rec, at: dict):

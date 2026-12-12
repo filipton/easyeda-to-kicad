@@ -36,7 +36,7 @@ class Options:
     jobs: int = 0  # boards translated side by side (0: up to 4)
     # a limit missed by no more than this (mm) is rounding between EasyEDA's units and KiCad's, not a design
     # error: the board's rules are then written that little lower (0: rules exactly as in EasyEDA)
-    tolerance: float = 0.003
+    tolerance: float = 0.0
     # progress(start, end, est_seconds, label, sub): a step covering [start, end) of the job began (sub=None) or is
     # sub*100 % done; est_seconds is its estimated duration, for interpolating and an ETA
     progress: object = None
@@ -50,10 +50,16 @@ class Report:
     stats: dict = field(default_factory=dict)
     warnings: list = field(default_factory=list)
     checks: dict = field(default_factory=dict)
+    failures: list = field(default_factory=list)
 
 
 def find_kicad_cli(explicit: str | None = None) -> str | None:
-    cands = [explicit, shutil.which("kicad-cli"), "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
+    if explicit:
+        cli = shutil.which(explicit)
+        if not cli:
+            raise FileNotFoundError(f"Cannot run kicad-cli at {explicit}")
+        return cli
+    cands = [shutil.which("kicad-cli"), "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli",
              "/usr/bin/kicad-cli", r"C:\\Program Files\\KiCad\\10.0\\bin\\kicad-cli.exe"]
     for c in cands:
         if c and os.path.exists(c):
@@ -64,7 +70,18 @@ def find_kicad_cli(explicit: str | None = None) -> str | None:
 def proj_name(s: str) -> str:
     s = sane_name(s)
     s = re.sub(r"[^\w.\-]+", "_", s, flags=re.UNICODE)
-    return s.strip("_") or "board"
+    return s.strip("_.") or "board"
+
+
+def default_out(src: str, parent: str = "") -> str:
+    """Choose a fresh output folder, leaving earlier imports editable."""
+    name = proj_name(os.path.splitext(os.path.basename(src))[0]) + "-kicad"
+    dest = os.path.join(parent if parent and os.path.isdir(parent) else os.path.dirname(os.path.abspath(src)), name)
+    candidate, n = dest, 2
+    while os.path.lexists(candidate):
+        candidate = f"{dest}-{n}"
+        n += 1
+    return candidate
 
 
 def _nostep(key, label, sub=None):
@@ -136,8 +153,11 @@ def convert_project(path: str, out_dir: str, opts: Options | None = None, log=pr
         f"{len(proj.boards)} board(s)")
     boards = [b for b in proj.boards if b.pcb or b.schematic]
     if opts.boards:
-        want = {w.lower() for w in opts.boards}
-        boards = [b for b in boards if b.name.lower() in want or proj_name(b.name).lower() in want]
+        want = {w.casefold() for w in opts.boards}
+        unknown = want - {n.casefold() for b in boards for n in (b.name, proj_name(b.name))}
+        if unknown:
+            raise ValueError(f"Unknown board(s) {', '.join(sorted(unknown))}. Use --list to check board names.")
+        boards = [b for b in boards if b.name.casefold() in want or proj_name(b.name).casefold() in want]
     plan = [(i, k, e) for i, b in enumerate(boards) for k, e in _plan(proj, b, opts)]
     total = sum(e for _, _, e in plan) or 1
     f0 = max(0.02, min(0.3, read_s / (read_s + total)))  # the bar's share of the reading that's done now
@@ -146,10 +166,18 @@ def convert_project(path: str, out_dir: str, opts: Options | None = None, log=pr
     jobs = []
     for i, b in enumerate(boards):
         name = proj_name(b.name)
-        while name.lower() in names_used:
+        while name.casefold() in names_used:
             name += "_"
-        names_used.add(name.lower())
+        names_used.add(name.casefold())
+        dest = os.path.join(out_dir, name)
+        if os.path.lexists(dest):
+            raise FileExistsError(f"Board folder already exists at {dest}. Choose another output folder.")
         jobs.append((i, b, name))
+    # Reserve all folders before any worker starts, including on case-insensitive filesystems.
+    if jobs:
+        os.makedirs(out_dir, exist_ok=True)
+        for _, _, name in jobs:
+            os.mkdir(os.path.join(out_dir, name))
     many = len(boards) > 1
     lock = threading.Lock()
 
@@ -193,14 +221,36 @@ def convert_board(proj: Project, b: Board, out: str, name: str, opts: Options, l
         side.shutdown(wait=True)
 
 
+def _pad_nets(proj, b):
+    return {r.str("padNet") for r in proj.pcbs[b.pcb].of("PAD_NET") if r.str("padNet")} if b.pcb else set()
+
+
+def _check_result(proc, path, key, rep):
+    result = _read_json(path)
+    _remove(path)
+    expected = "sheets" if key == "erc" else "violations"
+    if proc.returncode not in (0, 5) or not isinstance(result, dict) or expected not in result:
+        detail = (proc.stderr or proc.stdout or "missing or invalid check output").strip()[:300]
+        rep.failures.append(f"{key.upper()} failed (exit {proc.returncode}) — {detail}")
+        return None
+    return result
+
+
 def _convert_board(proj, b, out, name, opts, log, step, rep, fp_names, lib, cli, side) -> Report:
     sch_res = kn = None
+    if not cli:
+        rep.warnings.append("kicad-cli unavailable. Netlist synchronization, ERC and DRC were skipped.")
+    if not opts.run_checks and b.schematic:
+        rep.warnings.append("ERC disabled.")
+    if not opts.refill_zones and b.pcb:
+        rep.warnings.append("DRC disabled.")
     models_job = side.submit(fetch_models, proj, b, fp_names, out, lib, log, rep, step) if opts.download_3d else None
     erc_job = net_job = None
     if b.schematic and b.schematic in proj.schematics:
         step("sch", "Translating the schematic")
         placed = pcb_footprint_map(proj, proj.pcbs[b.pcb]) if b.pcb else {}
-        sc = SchematicConverter(proj, proj.schematics[b.schematic], name, lib, fp_names, lib, placed_fp=placed)
+        sc = SchematicConverter(proj, proj.schematics[b.schematic], name, lib, fp_names, lib, placed_fp=placed,
+                                pcb_nets=_pad_nets(proj, b))
         sch_res = sc.convert()
         if opts.kicad_symbols:
             stock = stock_schematic(proj, b, name, lib, fp_names, placed, sch_res, opts, log, rep, step)
@@ -237,15 +287,15 @@ def _convert_board(proj, b, out, name, opts, log, step, rep, fp_names, lib, cli,
                 if kn is None:
                     kn = net_job.result()
                 cmp = compare(kn, pcb_res.pad_nets)
-                override, rename = pcb_net_names(kn, pcb_res.pad_nets, cmp)
+                override, rename = pcb_net_names(kn, pcb_res.pad_nets, cmp, pcb_res.nets)
                 conv = BoardConverter(proj, doc, lib, fp_names, sch_links=sch_res.links, net_rename=rename,
                                       pad_nets_override=override, pin_info=sch_res.pin_info, models=models)
                 pcb_res = conv.convert()
                 rep.checks["connectivity"] = {k: cmp[k] for k in ("nets_checked", "split", "merged", "missing", "extra",
-                                                                  "open")}
-                rep.checks["connectivity"]["identical"] = identical(cmp)
+                                                                  "open", "absent", "blocked")}
+                rep.checks["connectivity"]["ambiguous_pad_numbers"] = pcb_res.stats.get("ambiguous_pad_numbers", 0)
             except Exception as e:  # keep EasyEDA names
-                rep.warnings.append(f"net name sync skipped: {e}")
+                rep.failures.append(f"Netlist synchronization failed. Kept EasyEDA net names. {e}")
                 pcb_res = None
         if pcb_res is None or (models and not (sch_res and cli)):
             pcb_res = BoardConverter(proj, doc, lib, fp_names, sch_links=sch_res.links if sch_res else None,
@@ -315,32 +365,32 @@ def _convert_board(proj, b, out, name, opts, log, step, rep, fp_names, lib, cli,
         if sch_res:
             args.append("--schematic-parity")
         r = subprocess.run(args + [pcb_path], capture_output=True, text=True)
-        if r.returncode not in (0, 5):
-            rep.warnings.append(f"zone refill failed: {r.stderr.strip()[:300]}")
-        rep.checks["drc"] = _read_json(os.path.join(out, "drc.json"))
+        rep.checks["drc"] = _check_result(r, os.path.join(out, "drc.json"), "drc", rep)
         near = near_misses(rep.checks["drc"], opts.tolerance) if pcb_res.retune else []
         if near:
             # as little as it takes, in whole um; only the rules change, the board stays as it is
-            tol = math.ceil((max(near) + 0.0002) * 1000 - 1e-9) / 1000
+            tol = min(opts.tolerance, math.ceil((max(near) + 0.0002) * 1000 - 1e-9) / 1000)
             pcb_res.netclasses, pcb_res.design_rules, pcb_res.dru = pcb_res.retune(tol)
             if pcb_res.dru:
                 with open(os.path.join(out, f"{name}.kicad_dru"), "w", encoding="utf-8") as f:
                     f.write(pcb_res.dru)
             write_pro()
-            subprocess.run([a for a in args if a not in ("--refill-zones", "--save-board")] + [pcb_path],
-                           capture_output=True, text=True)
-            rep.checks["drc"] = _read_json(os.path.join(out, "drc.json")) or rep.checks["drc"]
+            r = subprocess.run([a for a in args if a not in ("--refill-zones", "--save-board")] + [pcb_path],
+                               capture_output=True, text=True)
+            rep.checks["drc"] = _check_result(r, os.path.join(out, "drc.json"), "drc", rep)
             rep.warnings.append(
                 f"{len(near)} place(s) miss a clearance or width limit by {min(near) * 1000:.1f} to "
                 f"{max(near) * 1000:.1f} um (rounding between EasyEDA's units and KiCad's): this board's rules are "
-                f"written {tol * 1000:g} um lower so that they pass. --tolerance 0 keeps the rules exact")
-        _remove(os.path.join(out, "drc.json"))
+                f"written {tol * 1000:g} um lower by request")
+
     if erc_job:
         step("erc", "Running KiCad's electrical-rule check")
-        erc_job.result()
-        ej = os.path.join(out, "erc.json")
-        rep.checks["erc"] = _read_json(ej)
-        _remove(ej)
+        rep.checks["erc"] = _check_result(erc_job.result(), os.path.join(out, "erc.json"), "erc", rep)
+    con = rep.checks.get("connectivity")
+    if con:
+        conflicts = sum(v.get("type") == "net_conflict" for v in (rep.checks.get("drc") or {}).get("schematic_parity", []))
+        con["parity_conflicts"] = conflicts
+        con["identical"] = identical(con)
     write_report(rep, proj, b, name)
     log(f"  {b.name} -> {out}")
     return rep
@@ -480,7 +530,7 @@ def stock_schematic(proj, b, name, lib, fp_names, placed, plain, opts, log, rep,
                 step("stock", "KiCad standard symbols: placing and checking connectivity"
                      + (f" (pass {attempt + 1})" if attempt else ""), 0.4 + 0.12 * attempt)
                 sc = SchematicConverter(proj, proj.schematics[b.schematic], name, lib, fp_names, lib, placed_fp=placed,
-                                        stock=True, categories=cats, stock_skip=skip)
+                                        stock=True, categories=cats, stock_skip=skip, pcb_nets=_pad_nets(proj, b))
                 res = sc.convert()
                 kn = netlist(res, f"stock{attempt}")
                 got = _nets(kn)
@@ -510,13 +560,17 @@ def _library_model(code: str, fp_doc) -> tuple:
     if _known_missing(key, 7 * 86400):
         raise LcscError(f"{code}: no usable 3D model in the library")
     at = fetch_device(code).get("attributes") or {}
-    if not at.get("3D Model") or not at.get("Footprint"):
+    model = at.get("3D Model")
+    if not model and at.get("3D Model Title"):
+        from .lcsc import find_model
+        model = find_model(at["3D Model Title"])
+    if not model or not at.get("Footprint"):
         _mark_missing(key)
         raise LcscError(f"{code}: no 3D model")
     if _pads(_doc(fetch_component(at["Footprint"]), "fp")) != _pads(fp_doc):
         _mark_missing(key)
         raise LcscError(f"{code}: library footprint differs from the project's")
-    return str(at["3D Model"]), str(at.get("3D Model Transform") or "")
+    return str(model), str(at.get("3D Model Transform") or "")
 
 
 def fetch_models(proj: Project, b: Board, fp_names: dict, out: str, lib: str, log, rep: Report,
@@ -554,10 +608,11 @@ def fetch_models(proj: Project, b: Board, fp_names: dict, out: str, lib: str, lo
         tr = str(at.get("3D Model Transform") or "")
         code = str(at.get("Supplier Part") or "").strip().upper()
         cands = wanted.setdefault(fu, [])
-        if mu:
+        if mu or title:
             named.setdefault(fu, title or mu)
+        if mu:
             cands.append(lambda mu=mu, tr=tr: (mu, tr, ""))
-        if mu and title:
+        if title:
             cands.append(lambda title=title, tr=tr: (find_model(title), tr, f"model '{title}' found by name"))
         if re.fullmatch(r"C\d+", code):
             cands.append(lambda code=code, fp=proj.footprints[fu]: _library_model(code, fp)
@@ -602,7 +657,7 @@ def fetch_models(proj: Project, b: Board, fp_names: dict, out: str, lib: str, lo
         title = own.get("3D Model Title") or str(dev.get("3D Model Title") or "")
         tr = own.get("3D Model Transform") or str(dev.get("3D Model Transform") or "")
         same = mu == str(dev.get("3D Model") or "") and fu in models
-        path = os.path.join(shapes, f"{name}.step" if same else f"{name}__{cid}.step")
+        path = os.path.join(shapes, f"{name}.step" if same else f"{name}__{sane_name(cid)}.step")
         try:
             if same:
                 with open(path, "rb") as f:
@@ -622,6 +677,7 @@ def fetch_models(proj: Project, b: Board, fp_names: dict, out: str, lib: str, lo
             continue
         models[f"comp:{cid}"] = model_from_transform(f"${{KIPRJMOD}}/{lib}.3dshapes/{os.path.basename(path)}", tr,
                                                      step_extent(data))
+    rep.stats.update(models_added=len(models), models_unavailable=failed, models_substituted=len(notes))
     log(f"  3D models: {len(models)} added" + (f" ({len(notes)} replaced by the library's current one)" if notes
                                                 else "") + (f", {failed} not available" if failed else ""))
     if notes:
@@ -654,9 +710,8 @@ def _remove(path: str):
 DESIGN_NOTES = {
     "pin_not_connected": "EasyEDA has no no-connect flags in these sheets; add KiCad no-connect markers where intended",
     "power_pin_not_driven": "KiCad wants a PWR_FLAG on nets fed from connectors/regulators (EasyEDA has no such check)",
-    "missing_footprint": "symbol exists in the EasyEDA schematic but was never placed on the EasyEDA PCB",
-    "net_conflict": "the EasyEDA PCB and its schematic disagree here (a pad on other copper than its pin's net, or a "
-                    "pad without a pin): the board keeps the copper it has",
+    "missing_footprint": "no matching PCB footprint. Check the source placement and library",
+    "net_conflict": "KiCad found a pin or net mismatch. Compare with the source before updating the PCB",
 }
 
 
@@ -672,16 +727,26 @@ def write_report(rep: Report, proj: Project, b: Board, name: str) -> str:
         L_.append("")
     con = rep.checks.get("connectivity")
     if con:
-        ok = identical(con)
+        status = "**identical**." if identical(con) else "**differences found**."
+        if not con["nets_checked"]:
+            status = "**no PCB nets to compare**."
         L_ += ["## Schematic ↔ PCB connectivity", "",
                f"{con['nets_checked']} PCB nets compared with KiCad's netlist of the translated schematic: "
-               + ("**identical**." if ok else "**differences found**:"), ""]
+               + status, ""]
         for en, ks in con["split"]:
             L_.append(f"- EasyEDA net `{en}` maps to several schematic nets: {ks}")
         for k, ens in con["merged"].items():
             L_.append(f"- schematic net `{k}` joins PCB nets {ens}")
         for nd, en in con["missing"][:50]:
             L_.append(f"- pad {nd[0]}.{nd[1]} (net `{en}`) has no schematic pin")
+        for key, desc in (("absent", "connected schematic pins without a matching PCB pad"),
+                          ("extra", "wired schematic pins whose source pads had no net")):
+            if con[key]:
+                L_.append(f"- {len(con[key])} {desc}")
+                for (ref, pin), net in con[key][:50]:
+                    L_.append(f"    - {ref}.{pin} ({net})")
+        for (ref, pin), net in con["blocked"]:
+            L_.append(f"- {ref}.{pin} left unassigned because unrelated PCB copper already uses `{net}`")
         for nd, en in (con.get("open") or [])[:50]:
             L_.append(f"- pad {nd[0]}.{nd[1]} (net `{en}`) is not connected in the schematic")
         L_.append("")
@@ -708,6 +773,8 @@ def write_report(rep: Report, proj: Project, b: Board, name: str) -> str:
         if not cnt:
             L_.append("- no violations")
         L_.append("")
+    if rep.failures:
+        L_ += ["## Incomplete checks", ""] + [f"- {error}" for error in rep.failures] + [""]
     if rep.warnings:
         L_ += ["## Translation notes", ""]
         for w, n in Counter(rep.warnings).most_common():

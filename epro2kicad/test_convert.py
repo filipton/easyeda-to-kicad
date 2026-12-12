@@ -150,8 +150,196 @@ def v3_records():
     assert [r.id for r in out] == ["w1"] and out[0].d["segments"] == [(0, 0, 5, 0)], out
 
 
+def net_integrity():
+    # A track or zone with no numbered pads still owns its net name.
+    pads = {("J1", "1"): "old", ("J1", "2"): ""}
+    sch = {"shield": {("J1", "1")}, "bias": {("J1", "2"), ("R1", "1")}}
+    cmp = compare(sch, pads)
+    assert not identical(cmp) and cmp["absent"] == [(("R1", "1"), "bias")]
+    names, rename = pcb_net_names(sch, pads, cmp, {"shield", "bias", "old"})
+    assert names[("J1", "1")] != rename.get("shield", "shield")
+    assert names[("J1", "2")] != rename.get("bias", "bias")
+    assert not identical(compare(sch, {}))
+    schematic = {"shield": set(pads)}
+    result = compare(schematic, pads)
+    names, _ = pcb_net_names(schematic, pads, result, {"old", "shield"})
+    assert names[("J1", "2")] == "" and not identical(result), result
+    # A fallback PCB name must not take the name a previously unassigned pad needs.
+    source = {("J1", "1"): "A", ("J1", "2"): ""}
+    schematic = {"A": {("J1", "2"), ("R1", "1")}}
+    names, _ = pcb_net_names(schematic, source, compare(schematic, source))
+    assert names[("J1", "1")] != names[("J1", "2")] == "A", names
+    # A user label can start with "unconnected-" too.
+    cmp = compare({"unconnected-detect": set(pads)}, {p: "X" for p in pads})
+    assert identical(cmp) and cmp["rename"] == {"X": "unconnected-detect"}
+
+
+def manufacturing_layers():
+    from .easyeda.project import Doc, Project
+    from .kicad.board import BoardConverter
+    from .kicad.footprint import FpOptions, convert_pad
+    from .kicad.layers import LayerMap
+    from .kicad.footprint import _via_pad
+    # In some v2 round holes the slot length is stale. The drill diameter is the height.
+    hole = convert_pad(Rec("PAD", "h", {"layerId": 12, "defaultPad": {"padType": "ELLIPSE", "width": 140, "height": 140},
+                                       "hole": {"holeType": "ROUND", "width": 118.1102, "height": 106.2992}}),
+                       LayerMap(), (0, 0), FpOptions())
+    assert hole.drill == (False, 2.69999968, 2.69999968), hole.drill
+    via = _via_pad(Rec("VIA", "v", {"holeDiameter": 10, "viaDiameter": 20,
+                                    "topSolderExpansion": -1000, "bottomSolderExpansion": 0}), (0, 0), [])
+    assert via.layers == ["*.Cu", "B.Mask"], via
+    assert via.flipped().layers == ["*.Cu", "F.Mask"]
+    inherited = _via_pad(Rec("VIA", "v", {"holeDiameter": 10, "viaDiameter": 20}), (0, 0), [], (True, False))
+    assert inherited.layers == inherited.flipped().layers == ["*.Cu", "B.Mask"]
+    # The pad belongs to the bottom of the library footprint before the component is flipped.
+    pad = convert_pad(Rec("PAD", "p", {"layerId": 2, "defaultPad": {"padType": "RECT", "width": 20, "height": 10},
+                                      "topPasteExpansion": 0, "bottomPasteExpansion": -3937,
+                                      "topSolderExpansion": -1000, "bottomSolderExpansion": 4}),
+                      LayerMap(), (0, 0), FpOptions())
+    assert pad.layers == ["B.Cu", "B.Mask"] and pad.mask_margin == 4 * MIL, pad
+    doc = Doc("board", "Board", [
+        Rec("RULE", "s", {"ruleType": "SOLDER", "name": "s", "isDefault": True,
+                          "context": {"viaTopExpan": -1000, "viaBotExpan": 0}}),
+        Rec("VIA", "v", {"holeDiameter": 10, "viaDiameter": 20,
+                         "topSolderExpansion": 0, "bottomSolderExpansion": -1000}),
+        Rec("ARC", "arc", {"startX": 0, "startY": 0, "endX": 100, "endY": 0,
+                           "angle": 0.001, "layerId": 1, "width": 6, "locked": True})])
+    board = BoardConverter(Project("test", 3), doc, "L", {}).convert().sexp
+    items = {x[0]: x for x in board if isinstance(x, list)}
+    assert ["tenting", ["front", "yes"], ["back", "no"]] in items["setup"]
+    assert ["tenting", ["front", "no"], ["back", "yes"]] in items["via"]
+    assert ["locked", "yes"] in items["segment"]
+
+
+def sheet_links():
+    from .easyeda.project import Doc, Page, Project, Schematic
+    from .kicad.schematic import SchematicConverter
+    # EasyEDA short markers may link separately named nets which remain distinct on the PCB.
+    proj = Project("Example", 3)
+    proj.symbols["s"] = Doc("s", "Bridge", [Rec("PIN", "1", {"x": -10}), Rec("PIN", "2", {"x": 10})],
+                            {"symbolType": 22})
+    doc = Doc("p", "main", [
+        Rec("COMPONENT", "c", {"x": 100, "y": 0}),
+        Rec("ATTR", "a", {"parentId": "c", "key": "Symbol", "value": "s"}),
+        Rec("WIRE", "a1", {"segments": [(50, 0, 90, 0)]}),
+        Rec("WIRE", "b1", {"segments": [(110, 0, 150, 0)]}),
+        Rec("ATTR", "n1", {"parentId": "a1", "key": "NET", "value": "A"}),
+        Rec("ATTR", "n2", {"parentId": "b1", "key": "NET", "value": "B"})])
+    sch = Schematic("s", "Main", [Page("p", "main", 1, doc), Page("q", "Sheet", 2, Doc("q", "Sheet"))])
+    def translate(nets):
+        return SchematicConverter(proj, sch, "Main", "Main", {}, "Main", pcb_nets=nets).convert()
+    res = translate({"A", "B"})
+    assert len({n.lower() for n in res.files}) == 3, res.files.keys()
+    assert res.stats["wires"] == 2 and res.stats["short_markers"] == 1, res.stats
+    assert translate({"A"}).stats["wires"] == 3
+
+
+def project_output():
+    import os
+    import tempfile
+    from .convert import proj_name
+    from .kicad.projectfile import write_lib_table
+    from .sexp import loads
+    assert proj_name("..") not in (".", "..")
+    with tempfile.TemporaryDirectory() as td:
+        table = os.path.join(td, "sym-lib-table")
+        desc = 'Board "A" \\ prototype'
+        write_lib_table(table, "sym", [("A", "A.kicad_sym", desc)])
+        with open(table, encoding="utf-8") as f:
+            assert loads(f.read())[-1][-1] == ["descr", desc]
+
+
+def archive_integrity():
+    import json
+    from .easyeda.project import FormatError, parse_epru, parse_v2_doc
+    value = "part\u2028number\u2029A"
+    row = json.dumps(["TEXT", "id", value], ensure_ascii=False)
+    assert len(parse_v2_doc(row, "s", "S", "sch").recs) == 1
+    for read in (lambda: parse_epru(b'[]||{}|'), lambda: parse_epru(b'{"type":"DOCHEAD"}||[]|'),
+                 lambda: parse_epru(b'{"type":"DOCHEAD"}||{"docType":"PCB","uuid":[1]}|'),
+                 lambda: parse_v2_doc("[broken", "s", "S", "sch"),
+                 lambda: parse_epru(b'{"type":"DOCHEAD"}||{"docType":"PCB"}|\n{"type":"VIA"}||{broken|')):
+        try:
+            read()
+        except FormatError as e:
+            assert "line" in str(e)
+        else:
+            raise AssertionError("corrupt record silently omitted")
+
+
+def safe_import():
+    import json
+    import tempfile
+    import zipfile
+    from pathlib import Path
+    from .convert import Options, convert_project
+    from .kicad_plugin import default_out
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td, "source.epro")
+        with zipfile.ZipFile(src, "w") as z:
+            z.writestr("project.json", json.dumps({"pcbs": {"a": "A", "b": "B"}}))
+            for name in ("a", "b"):
+                z.writestr(f"PCB/{name}.epcb", '["HEAD",{}]')
+        out = Path(default_out(str(src)))
+        (out / "B").mkdir(parents=True)
+        old = out / "B" / "B.kicad_pcb"
+        old.write_text("edited")
+        assert Path(default_out(str(src))) != out
+        for opts in (Options(), Options(boards=["A", "missing"]), Options(kicad_cli=str(out / "missing"))):
+            try:
+                convert_project(str(src), str(out), opts, log=lambda _: None)
+            except (FileExistsError, ValueError, FileNotFoundError):
+                pass
+            else:
+                raise AssertionError("unsafe import")
+            assert not (out / "A").exists() and old.read_text() == "edited"
+
+
+def embedded_library():
+    import json
+    import tempfile
+    import zipfile
+    from pathlib import Path
+    from .easyeda.project import load
+    # Some v2 PCB files start with edited project footprints. Each has its own canvas.
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td, "source.epro")
+        with zipfile.ZipFile(src, "w") as z:
+            z.writestr("project.json", json.dumps({"pcbs": {"a": "A"}}))
+            z.writestr("PCB/a.epcb", '\n'.join([
+                '["DOCTYPE","FOOTPRINT","1.7"]', '["HEAD",{"uuid":"a_c1","title":"BGA"}]',
+                '["CANVAS",0,0]', '["PAD","p1",0,"",1,"A1",0,0]',
+                '["DOCTYPE","PCB","1.8"]', '["HEAD",{}]', '["CANVAS",50,60]']))
+        proj = load(str(src))
+        board = proj.pcbs["a"]
+        assert not board.of("PAD") and board.of("CANVAS")[0].num("originX") == 50
+        assert proj.footprints["a_c1"].of("PAD")[0].str("num") == "A1"
+
+
+def duplicate_pads():
+    from .easyeda.project import Doc, Project
+    from .kicad.board import BoardConverter
+    proj = Project("Test", 3)
+    proj.footprints["f"] = Doc("f", "Test", [
+        Rec("PAD", p, {"num": "1", "layerId": 1, "centerX": x,
+                       "defaultPad": {"padType": "RECT", "width": 10, "height": 10}})
+        for p, x in (("a", 0), ("b", 50))])
+    doc = Doc("pcb", "Test", [
+        Rec("COMPONENT", "c", {}),
+        Rec("ATTR", "r", {"parentId": "c", "key": "Designator", "value": "J1"}),
+        Rec("ATTR", "fp", {"parentId": "c", "key": "Footprint", "value": "f"}),
+        Rec("PAD_NET", "n1", {"parentId": "c", "num": "1", "padId": "a", "padNet": "A"}),
+        Rec("PAD_NET", "n2", {"parentId": "c", "num": "1", "padId": "b", "padNet": "B"})])
+    def board(override=None):
+        return BoardConverter(proj, doc, "L", {"f": "Test"}, pad_nets_override=override).convert()
+    result = board()
+    names, _ = pcb_net_names({}, result.pad_nets, compare({}, result.pad_nets), result.nets)
+    assert board(names).nets == {"A", "B"} and result.warnings, names
+
+
 def main():
-    for check in (text_layout, polygons, rules, net_names, v3_records):
+    for check in (text_layout, polygons, rules, net_names, v3_records, net_integrity, manufacturing_layers, sheet_links,
+                  project_output, archive_integrity, safe_import, embedded_library, duplicate_pads):
         check()
     print("translation rules: ok")
 

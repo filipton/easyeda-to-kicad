@@ -77,14 +77,14 @@ class Project:
 
 
 def _read_lines(data: bytes):
-    for line in data.decode("utf-8", errors="replace").splitlines():
+    for number, line in enumerate(data.decode("utf-8-sig").split("\n"), 1):
         line = line.strip()
         if not line:
             continue
         try:
             yield json.loads(line)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise FormatError(f"Invalid EasyEDA record on line {number}: {exc}") from exc
 
 
 def load(path: str) -> Project:
@@ -119,8 +119,12 @@ def parse_v2_doc(data: bytes | str, uuid: str, title: str, kind: str) -> Doc:
     """One EasyEDA Pro v2 document (line-per-record JSON).  kind: sch | sym | pcb | fp"""
     if isinstance(data, str):
         data = data.encode("utf-8")
+    return _v2_records(_read_lines(data), uuid, title, kind)
+
+
+def _v2_records(rows, uuid, title, kind):
     doc = Doc(uuid, title)
-    for arr in _read_lines(data):
+    for arr in rows:
         if not isinstance(arr, list):
             continue
         r = norm_v2_sch(arr) if kind in ("sch", "sym") else norm_v2_pcb(arr)
@@ -134,6 +138,32 @@ def parse_v2_doc(data: bytes | str, uuid: str, title: str, kind: str) -> Doc:
     if kind == "sym":
         assign_v2_parts(doc.recs)
     return doc
+
+
+def _v2_pcb(data: bytes, uuid: str, title: str, proj: Project) -> Doc:
+    """A v2 PCB stream can include local footprint documents with their own coordinates."""
+    board, footprints = [], []
+    target = board
+    for row in _read_lines(data):
+        if isinstance(row, list) and row[:1] == ["DOCTYPE"]:
+            if row[1:2] == ["FOOTPRINT"]:
+                target = []
+                footprints.append(target)
+            elif row[1:2] == ["PCB"]:
+                target = board
+            else:
+                raise FormatError(f"{title} contains an unsupported document {row[1:2]}")
+        target.append(row)
+    for rows in footprints:
+        fp = _v2_records(rows, "", "", "fp")
+        fp.uuid = fp.meta.get("uuid")
+        if not fp.uuid:
+            raise FormatError(f"{title} has an embedded footprint without a UUID")
+        fp.title = fp.meta.get("title") or fp.uuid
+        proj.footprints[fp.uuid] = fp
+    if footprints and not board:
+        raise FormatError(f"{title} has embedded footprints but no PCB document")
+    return _v2_records(board, uuid, title, "pcb")
 
 
 def _load_v2(zf: zipfile.ZipFile, names: list[str], pj_name: str) -> Project:
@@ -170,9 +200,10 @@ def _load_v2(zf: zipfile.ZipFile, names: list[str], pj_name: str) -> Project:
         sch = Schematic(uuid, info.get("name") or uuid)
         for k, sh in enumerate(info.get("sheets") or []):
             fn = path("SHEET", uuid, f"{sh.get('id')}.esch")
-            if fn in nameset:
-                d = _v2_doc(zf, fn, sh.get("uuid") or f"{uuid}-{sh.get('id')}", sh.get("name") or f"P{k + 1}", "sch")
-                sch.pages.append(Page(sh.get("uuid") or d.uuid, sh.get("name") or f"P{k + 1}", int(sh.get("id") or k + 1), d))
+            if fn not in nameset:
+                raise FormatError(f"Missing schematic sheet {fn}")
+            d = _v2_doc(zf, fn, sh.get("uuid") or f"{uuid}-{sh.get('id')}", sh.get("name") or f"P{k + 1}", "sch")
+            sch.pages.append(Page(sh.get("uuid") or d.uuid, sh.get("name") or f"P{k + 1}", int(sh.get("id") or k + 1), d))
         sch.pages.sort(key=lambda p: p.index)
         proj.schematics[uuid] = sch
     for uuid, title in (pj.get("pcbs") or {}).items():
@@ -180,8 +211,12 @@ def _load_v2(zf: zipfile.ZipFile, names: list[str], pj_name: str) -> Project:
         if fn in nameset:
             if isinstance(title, dict):
                 title = title.get("title") or title.get("name") or uuid
-            proj.pcbs[uuid] = _v2_doc(zf, fn, uuid, str(title), "pcb")
+            proj.pcbs[uuid] = _v2_pcb(zf.read(fn), uuid, str(title), proj)
     for name, b in (pj.get("boards") or {}).items():
+        if b.get("pcb") and b["pcb"] not in proj.pcbs:
+            raise FormatError(f"{name} references missing PCB {b['pcb']}")
+        if b.get("schematic") and b["schematic"] not in proj.schematics:
+            raise FormatError(f"{name} references missing schematic {b['schematic']}")
         proj.boards.append(Board(name, b.get("schematic") or None, b.get("pcb") or None))
     for n in names:
         if n.startswith(prefix + "BLOB/") and n.endswith(".eblob"):
@@ -274,17 +309,15 @@ def parse_epru(data: bytes) -> list[tuple[dict, list[Rec]]]:
     docs: list[tuple[dict, dict[str, tuple[int, dict, dict]], list[str]]] = []
     cur = None
     skip = _SKIP
-    line_no = 0
-    for raw_line in data.decode("utf-8", errors="replace").splitlines():
-        line_no += 1
-        line = raw_line.rstrip("\r\n")
+    for line_no, raw_line in enumerate(data.decode("utf-8-sig").split("\n"), 1):
+        line = raw_line.strip()
         if not line:
             continue
         if line.endswith("|"):
             line = line[:-1]
         sep = line.find("||")
         if sep < 0:
-            continue
+            raise FormatError(f"Missing record separator on line {line_no}")
         m = _ROW_TYPE.search(line, 0, sep)
         if m and m.group(1) in skip:
             continue
@@ -292,17 +325,28 @@ def parse_epru(data: bytes) -> list[tuple[dict, list[Rec]]]:
             outer = json.loads(line[:sep])
             inner_s = line[sep + 2:]
             inner = json.loads(inner_s) if inner_s else None
-        except ValueError:
-            continue
-        if outer.get("type") == "DOCHEAD":
-            cur = (inner or {}, {}, [])
+        except ValueError as exc:
+            raise FormatError(f"Invalid EasyEDA record on line {line_no}: {exc}") from exc
+        if not isinstance(outer, dict) or not isinstance(outer.get("type"), str):
+            raise FormatError(f"Expected a record header on line {line_no}")
+        if inner is not None and not isinstance(inner, dict):
+            raise FormatError(f"Expected a record object on line {line_no}")
+        if outer["type"] == "DOCHEAD":
+            if (not inner or not isinstance(inner.get("docType"), str)
+                    or not isinstance(inner.get("uuid", ""), str)):
+                raise FormatError(f"Invalid document header on line {line_no}")
+            cur = (inner, {}, [])
             docs.append(cur)
-            skip = _SKIP | _SKIP_IN.get((inner or {}).get("docType"), set())
+            skip = _SKIP | _SKIP_IN.get(inner["docType"], set())
             continue
         if cur is None:
             continue
         rid = outer.get("id") or f"__line_{line_no}"
-        ticket = int(outer.get("ticket") or 0)
+        try:
+            hash(rid)
+            ticket = int(outer.get("ticket") or 0)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise FormatError(f"Invalid record ID or ticket on line {line_no}") from exc
         prev = cur[1].get(rid)
         if prev is None:
             cur[2].append(rid)
